@@ -1,5 +1,5 @@
 /**
- * SnapPhrase v1.7.2 — Apple-Inspired Spotlight & Frosted Glass Stylesheet
+ * SnapPhrase v1.7.3 — Apple-Inspired Spotlight & Frosted Glass Stylesheet
  * Supports Dark & Light mode, Fullscreen Blurred & Dimmed Focus Backdrop,
  * Centered Spotlight layout, Softwareupdate UI, Modals, and Context Menu.
  */
@@ -1991,6 +1991,17 @@ html.light .sync-status-pill.offline {
   color: #ff453a;
   border-color: rgba(255, 69, 58, 0.35);
   background: rgba(255, 69, 58, 0.1);
+}
+
+.prompt-field-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 4px;
+}
+
+#confirmModal .modal-footer {
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 

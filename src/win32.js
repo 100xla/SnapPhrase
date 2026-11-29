@@ -1,9 +1,9 @@
 /**
- * SnapPhrase v1.7.2 — Win32 Native Integration (Koffi FFI)
+ * SnapPhrase v1.7.3 — Win32 Native Integration (Koffi FFI)
  * Handles window focus, clipboard protection (Win+V history exclusion),
  * atomic SendInput keyboard simulation, unified Low-Level Keyboard Hook (WH_KEYBOARD_LL)
  * for Double-Tap Ctrl trigger + automatic Hotstring expansion,
- * DWM Acrylic full-screen backdrop blur, and multi-monitor aware desktop work area / window docking.
+ * DWM Acrylic full-screen backdrop blur, and native Windows Autostart Registry integration.
  */
 
 const path = require('path');
@@ -572,12 +572,19 @@ let keyboardCallbackPtr = null;
 let typedBuffer = '';
 let lastTypedHwnd = 0;
 let lastTypedExeLower = '';
+let lastKeystrokeAt = 0;
 let isExpandingHotstring = false;
+
+const HOTSTRING_IDLE_RESET_MS = 4000;
 
 // Double-Tap Ctrl state
 let ctrlDownTime = 0;
 let ctrlInvalidated = false;
 let lastValidCtrlTapUpTime = 0;
+
+function isKeyboardHookActive() {
+  return Boolean(keyboardHookHandle && keyboardCallbackPtr);
+}
 
 const IGNORED_MODIFIER_VKS = new Set([
   VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
@@ -609,6 +616,7 @@ function resetHotstringBuffer() {
   typedBuffer = '';
   lastTypedHwnd = 0;
   lastTypedExeLower = '';
+  lastKeystrokeAt = 0;
 }
 
 /**
@@ -641,6 +649,7 @@ function startKeyboardHook(options) {
   typedBuffer = '';
   lastTypedHwnd = 0;
   lastTypedExeLower = '';
+  lastKeystrokeAt = 0;
   ctrlDownTime = 0;
   ctrlInvalidated = false;
   lastValidCtrlTapUpTime = 0;
@@ -730,6 +739,14 @@ function startKeyboardHook(options) {
                   typedBuffer = '';
                   lastTypedHwnd = fgHwnd;
                   lastTypedExeLower = getWindowProcessName(fgHwnd).toLowerCase();
+                  lastKeystrokeAt = 0;
+                }
+
+                if (
+                  (lastKeystrokeAt > 0 && now - lastKeystrokeAt > HOTSTRING_IDLE_RESET_MS) ||
+                  isAnyMouseButtonDown()
+                ) {
+                  typedBuffer = '';
                 }
 
                 if (
@@ -752,11 +769,13 @@ function startKeyboardHook(options) {
 
                   if (isCommandShortcut || BUFFER_RESET_VKS.has(vk)) {
                     typedBuffer = '';
+                    lastKeystrokeAt = 0;
                   } else if (vk === VK_BACK) {
                     if (typedBuffer.length > 0) {
                       const chars = Array.from(typedBuffer);
                       chars.pop();
                       typedBuffer = chars.join('');
+                      lastKeystrokeAt = now;
                     }
                   } else {
                     const triggers = typeof options.getTriggers === 'function' ? options.getTriggers() : null;
@@ -783,6 +802,7 @@ function startKeyboardHook(options) {
                       if (len > 0) {
                         const ch = String.fromCharCode(...charBuf.subarray(0, len));
                         if (ch >= ' ') {
+                          lastKeystrokeAt = now;
                           typedBuffer += ch;
                           if (typedBuffer.length > 48) {
                             typedBuffer = typedBuffer.slice(-48);
@@ -864,6 +884,7 @@ function stopKeyboardHook() {
   typedBuffer = '';
   lastTypedHwnd = 0;
   lastTypedExeLower = '';
+  lastKeystrokeAt = 0;
   ctrlDownTime = 0;
   ctrlInvalidated = false;
   lastValidCtrlTapUpTime = 0;
@@ -1464,6 +1485,7 @@ module.exports = {
   simulatePaste,
   simulateBackspaces,
   simulateLeftArrows,
+  isKeyboardHookActive,
   startKeyboardHook,
   stopKeyboardHook,
   resetHotstringBuffer,

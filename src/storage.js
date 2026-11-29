@@ -1,15 +1,15 @@
 /**
- * SnapPhrase v1.7.2 — Storage & INI Database Engine
+ * SnapPhrase v1.7.3 — Storage & INI Database Engine
  * Handles atomic file operations, smart hash-verified rolling backups, INI serialization,
  * AES-256-CBC database encryption (lock & password change), JSON/CSV/INI import/export,
  * debounced usage persistence, and application settings.
  */
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const AES256 = require('./crypto');
+const syncEngine = require('./sync');
 
 const SETTINGS_SECTION = '__SnapPhraseSettings__';
 const LEGACY_ST_SECTION = '__SatzTresorSettings__';
@@ -169,6 +169,9 @@ class Storage {
     this._lastRollingBackupAt = 0;
     this._enforceStartupCenterPending = true;
     this._suppressSyncPush = false;
+    this._backupMetaCache = new Map();
+    this._syncMirrorGeneration = 0;
+    this._syncMirrorQueue = Promise.resolve();
     this.localSyncConfig = {
       folderPath: '',
       providerId: '',
@@ -179,102 +182,12 @@ class Storage {
     };
   }
 
-  static detectCloudProviders() {
-    if (
-      process.env.SNAPPHRASE_MOCK_CLOUD_PROVIDERS &&
-      process.env.SNAPPHRASE_MOCK_CLOUD_PROVIDERS.trim()
-    ) {
-      try {
-        const mocked = JSON.parse(process.env.SNAPPHRASE_MOCK_CLOUD_PROVIDERS);
-        if (Array.isArray(mocked)) return mocked;
-      } catch (e) {}
-    }
+  static detectCloudProviders(options = {}) {
+    return syncEngine.detectCloudProviders(options);
+  }
 
-    const home = os.homedir();
-    const candidates = [];
-    const seenRoots = new Set();
-
-    const addProvider = (id, name, rootDir) => {
-      if (!rootDir || typeof rootDir !== 'string') return;
-      const cleanRoot = path.resolve(rootDir.trim());
-      const normKey = cleanRoot.toLowerCase();
-      if (seenRoots.has(normKey)) return;
-      try {
-        if (fs.existsSync(cleanRoot) && fs.statSync(cleanRoot).isDirectory()) {
-          seenRoots.add(normKey);
-          candidates.push({
-            id,
-            name,
-            rootPath: cleanRoot,
-            targetFolder: path.join(cleanRoot, 'SnapPhrase'),
-          });
-        }
-      } catch (e) {}
-    };
-
-    // 1. OneDrive
-    const oneDrivePaths = [
-      process.env.OneDriveConsumer,
-      process.env.OneDrive,
-      process.env.OneDriveCommercial,
-      path.join(home, 'OneDrive'),
-    ];
-    for (const p of oneDrivePaths) {
-      if (p) {
-        addProvider('onedrive', 'OneDrive', p);
-        break;
-      }
-    }
-
-    // 2. Google Drive
-    const gDrivePaths = [
-      path.join(home, 'Google Drive'),
-      path.join(home, 'My Drive'),
-      path.join(home, 'Meine Ablage'),
-      'G:\\My Drive',
-      'G:\\Meine Ablage',
-    ];
-    for (const p of gDrivePaths) {
-      if (fs.existsSync(p)) {
-        addProvider('gdrive', 'Google Drive', p);
-        break;
-      }
-    }
-
-    // 3. Dropbox (via info.json or default folder)
-    let dropboxAdded = false;
-    const dropboxInfos = [
-      process.env.APPDATA ? path.join(process.env.APPDATA, 'Dropbox', 'info.json') : '',
-      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Dropbox', 'info.json') : '',
-    ].filter(Boolean);
-    for (const infoPath of dropboxInfos) {
-      try {
-        if (fs.existsSync(infoPath)) {
-          const parsed = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
-          const dbPath =
-            (parsed.personal && parsed.personal.path) ||
-            (parsed.business && parsed.business.path) ||
-            '';
-          if (dbPath && fs.existsSync(dbPath)) {
-            addProvider('dropbox', 'Dropbox', dbPath);
-            dropboxAdded = true;
-            break;
-          }
-        }
-      } catch (e) {}
-    }
-    if (!dropboxAdded) {
-      addProvider('dropbox', 'Dropbox', path.join(home, 'Dropbox'));
-    }
-
-    // 4. iCloud Drive
-    addProvider('icloud', 'iCloud Drive', path.join(home, 'iCloudDrive'));
-
-    // 5. Nextcloud & ownCloud
-    addProvider('nextcloud', 'Nextcloud', path.join(home, 'Nextcloud'));
-    addProvider('owncloud', 'ownCloud', path.join(home, 'ownCloud'));
-
-    return candidates;
+  _hashContent(input) {
+    return hashBufferOrString(input);
   }
 
   _loadPersistedUiPrefs() {
@@ -693,9 +606,27 @@ class Storage {
         .reverse()
         .slice(0, 5);
 
+      const pwTag =
+        this.isLocked || !this.masterPassword
+          ? 'locked'
+          : hashBufferOrString(this.masterPassword).slice(0, 16);
+
+      const activeFilesSet = new Set(files);
+      for (const existingKey of this._backupMetaCache.keys()) {
+        const keyFile = existingKey.split('|')[0];
+        if (!activeFilesSet.has(keyFile)) {
+          this._backupMetaCache.delete(existingKey);
+        }
+      }
+
       return files.map((fileName) => {
         const fullPath = path.join(this.backupDir, fileName);
         const stat = fs.statSync(fullPath);
+        const cacheKey = `${fileName}|${stat.size}|${Math.floor(stat.mtimeMs)}|${pwTag}`;
+        if (this._backupMetaCache.has(cacheKey)) {
+          return this._backupMetaCache.get(cacheKey);
+        }
+
         const raw = fs.readFileSync(fullPath, 'utf8');
         const encrypted = this._isEncryptedIniHeader(raw);
         let snippetCount = null;
@@ -707,13 +638,15 @@ class Storage {
             snippetCount = this._countSnippetsInIni(dec.ini);
           }
         }
-        return {
+        const entry = {
           fileName,
           createdAtMs: parseBackupTimestampMs(fileName, stat.mtimeMs),
           sizeBytes: stat.size,
           encrypted,
           snippetCount,
         };
+        this._backupMetaCache.set(cacheKey, entry);
+        return entry;
       });
     } catch (err) {
       console.error('[Storage] listRollingBackups error:', err);
@@ -856,6 +789,7 @@ class Storage {
 
     this.flushSave();
     this._syncCachedSettings();
+    this._backupMetaCache.clear();
     this.masterPassword = '';
     this.data.clear();
     this.isLocked = true;
@@ -883,6 +817,7 @@ class Storage {
       };
     }
 
+    this._backupMetaCache.clear();
     this.masterPassword = newPassword;
     this.encryptionVersion = 2;
     this.save();
@@ -1025,27 +960,12 @@ class Storage {
   }
 
   isSelfStorageFolder(targetFolder) {
-    if (!targetFolder || !this.filePath) return false;
-    try {
-      const a = path.resolve(String(targetFolder).trim()).toLowerCase();
-      const b = path.resolve(path.dirname(this.filePath)).toLowerCase();
-      return a === b;
-    } catch (e) {
-      return false;
-    }
+    return syncEngine.isSelfStorageFolder(this.filePath, targetFolder);
   }
 
-  getSyncStatus() {
+  getSyncStatus({ refreshProviders = false } = {}) {
     const folderPath = this.localSyncConfig.folderPath || '';
     const syncFilePath = folderPath ? path.join(folderPath, 'bausteine.ini') : '';
-    let reachable = false;
-    if (folderPath) {
-      try {
-        reachable = fs.existsSync(folderPath);
-      } catch (e) {
-        reachable = false;
-      }
-    }
     return {
       enabled: Boolean(folderPath),
       folderPath,
@@ -1053,45 +973,14 @@ class Storage {
       providerId: this.localSyncConfig.providerId || (folderPath ? 'custom' : ''),
       lastSyncedHash: this.localSyncConfig.lastSyncedHash || '',
       lastSyncedAt: this.localSyncConfig.lastSyncedAt || '',
-      status: !folderPath
-        ? 'idle'
-        : !reachable && this.localSyncConfig.lastSyncStatus === 'offline'
-          ? 'offline'
-          : this.localSyncConfig.lastSyncStatus || 'ok',
+      status: !folderPath ? 'idle' : this.localSyncConfig.lastSyncStatus || 'ok',
       error: this.localSyncConfig.lastSyncError || '',
-      detectedProviders: Storage.detectCloudProviders(),
+      detectedProviders: Storage.detectCloudProviders({ forceRefresh: refreshProviders }),
     };
   }
 
   inspectSyncFolder(targetFolder) {
-    const cleanFolder = String(targetFolder || '').trim();
-    if (!cleanFolder) return { valid: false, reason: 'empty' };
-    if (this.isSelfStorageFolder(cleanFolder)) {
-      return { valid: false, reason: 'self-folder' };
-    }
-
-    const remoteFile = path.join(cleanFolder, 'bausteine.ini');
-    try {
-      if (!fs.existsSync(remoteFile)) {
-        return { valid: true, hasExistingRemoteFile: false, differsFromLocal: false };
-      }
-      const remoteRaw = fs.readFileSync(remoteFile, 'utf8');
-      if (!remoteRaw || remoteRaw.trim().length < 5) {
-        return { valid: true, hasExistingRemoteFile: false, differsFromLocal: false };
-      }
-      const remoteHash = hashBufferOrString(remoteRaw);
-      const localRaw = fs.existsSync(this.filePath) ? fs.readFileSync(this.filePath, 'utf8') : '';
-      const localHash = localRaw ? hashBufferOrString(localRaw) : '';
-      const stat = fs.statSync(remoteFile);
-      return {
-        valid: true,
-        hasExistingRemoteFile: true,
-        differsFromLocal: remoteHash !== localHash,
-        remoteModifiedAt: stat.mtime ? stat.mtime.toISOString() : '',
-      };
-    } catch (err) {
-      return { valid: false, reason: 'unreachable', error: err.message };
-    }
+    return syncEngine.inspectSyncFolder(this.filePath, targetFolder, hashBufferOrString);
   }
 
   configureSyncFolder(targetFolder, options = {}) {
@@ -1124,11 +1013,12 @@ class Storage {
     return {
       success: syncResult.status === 'ok',
       ...syncResult,
-      syncStatus: this.getSyncStatus(),
+      syncStatus: this.getSyncStatus({ refreshProviders: true }),
     };
   }
 
   disconnectSyncFolder() {
+    this._syncMirrorGeneration++;
     this._pendingSyncMirrorContent = null;
     this.localSyncConfig.folderPath = '';
     this.localSyncConfig.providerId = '';
@@ -1148,30 +1038,11 @@ class Storage {
   _mirrorToSyncFolderSync(fileContent) {
     const folderPath = this.localSyncConfig.folderPath;
     if (!folderPath || this.inMemoryOnly) return false;
+    this._syncMirrorGeneration++;
     this._pendingSyncMirrorContent = null;
 
     try {
-      if (!fs.existsSync(folderPath)) {
-        fs.mkdirSync(folderPath, { recursive: true });
-      }
-      const syncFilePath = path.join(folderPath, 'bausteine.ini');
-      const tmpSyncPath = `${syncFilePath}.${process.pid}.${Date.now()}.tmp`;
-      try {
-        fs.writeFileSync(tmpSyncPath, fileContent, 'utf8');
-        try {
-          fs.renameSync(tmpSyncPath, syncFilePath);
-        } catch (renameErr) {
-          fs.writeFileSync(syncFilePath, fileContent, 'utf8');
-          try {
-            if (fs.existsSync(tmpSyncPath)) fs.unlinkSync(tmpSyncPath);
-          } catch (e) {}
-        }
-      } finally {
-        try {
-          if (fs.existsSync(tmpSyncPath)) fs.unlinkSync(tmpSyncPath);
-        } catch (e) {}
-      }
-
+      syncEngine.mirrorFileSync(folderPath, fileContent);
       const contentHash = hashBufferOrString(fileContent);
       this.localSyncConfig.lastSyncedHash = contentHash;
       this.localSyncConfig.lastSyncedAt = new Date().toISOString();
@@ -1186,46 +1057,43 @@ class Storage {
     }
   }
 
-  async _mirrorToSyncFolderAsync(fileContent) {
+  _mirrorToSyncFolderAsync(fileContent) {
     const folderPath = this.localSyncConfig.folderPath;
-    if (!folderPath || this.inMemoryOnly) return false;
+    if (!folderPath || this.inMemoryOnly) return Promise.resolve(false);
+
+    const gen = ++this._syncMirrorGeneration;
     this._pendingSyncMirrorContent = fileContent;
 
-    try {
-      await fs.promises.mkdir(folderPath, { recursive: true });
-      const syncFilePath = path.join(folderPath, 'bausteine.ini');
-      const tmpSyncPath = `${syncFilePath}.${process.pid}.${Date.now()}.tmp`;
+    const run = async () => {
+      if (gen !== this._syncMirrorGeneration) {
+        return false;
+      }
+      const activeFolder = this.localSyncConfig.folderPath;
+      if (!activeFolder || this.inMemoryOnly) {
+        return false;
+      }
       try {
-        await fs.promises.writeFile(tmpSyncPath, fileContent, 'utf8');
-        try {
-          await fs.promises.rename(tmpSyncPath, syncFilePath);
-        } catch (renameErr) {
-          await fs.promises.writeFile(syncFilePath, fileContent, 'utf8');
-          try {
-            await fs.promises.unlink(tmpSyncPath);
-          } catch (e) {}
+        await syncEngine.mirrorFileAsync(activeFolder, fileContent);
+        if (gen === this._syncMirrorGeneration) {
+          this._pendingSyncMirrorContent = null;
+          this.localSyncConfig.lastSyncedHash = hashBufferOrString(fileContent);
+          this.localSyncConfig.lastSyncedAt = new Date().toISOString();
+          this.localSyncConfig.lastSyncStatus = 'ok';
+          this.localSyncConfig.lastSyncError = '';
+          this._writePersistedUiPrefs();
         }
-      } finally {
-        try {
-          await fs.promises.unlink(tmpSyncPath);
-        } catch (e) {}
+        return true;
+      } catch (err) {
+        if (gen === this._syncMirrorGeneration) {
+          this.localSyncConfig.lastSyncStatus = 'offline';
+          this.localSyncConfig.lastSyncError = err.message;
+        }
+        return false;
       }
+    };
 
-      if (this._pendingSyncMirrorContent === fileContent) {
-        this._pendingSyncMirrorContent = null;
-      }
-      const contentHash = hashBufferOrString(fileContent);
-      this.localSyncConfig.lastSyncedHash = contentHash;
-      this.localSyncConfig.lastSyncedAt = new Date().toISOString();
-      this.localSyncConfig.lastSyncStatus = 'ok';
-      this.localSyncConfig.lastSyncError = '';
-      this._writePersistedUiPrefs();
-      return true;
-    } catch (err) {
-      this.localSyncConfig.lastSyncStatus = 'offline';
-      this.localSyncConfig.lastSyncError = err.message;
-      return false;
-    }
+    this._syncMirrorQueue = this._syncMirrorQueue.then(run, run);
+    return this._syncMirrorQueue;
   }
 
   _applyPulledRawContent(remoteRaw) {
@@ -1294,94 +1162,11 @@ class Storage {
   }
 
   syncNow(options = {}) {
-    const folderPath = this.localSyncConfig.folderPath;
-    if (!folderPath || this.inMemoryOnly) {
-      return { status: 'idle', action: 'none', changed: false };
-    }
+    return syncEngine.syncTwoWaySync(this, options);
+  }
 
-    this.flushSave();
-
-    const syncFilePath = path.join(folderPath, 'bausteine.ini');
-    const forceMode = options.force === 'pull' ? 'pull' : options.force === 'push' ? 'push' : '';
-
-    try {
-      const localExists = fs.existsSync(this.filePath);
-      const localRaw = localExists ? fs.readFileSync(this.filePath, 'utf8') : '';
-      const localHash = localRaw ? hashBufferOrString(localRaw) : '';
-
-      if (!fs.existsSync(syncFilePath)) {
-        if (!localRaw) {
-          return { status: 'ok', action: 'none', changed: false };
-        }
-        const ok = this._mirrorToSyncFolderSync(localRaw);
-        return {
-          status: ok ? 'ok' : 'offline',
-          action: ok ? 'pushed' : 'offline',
-          changed: false,
-        };
-      }
-
-      const remoteRaw = fs.readFileSync(syncFilePath, 'utf8');
-      if (!remoteRaw || remoteRaw.trim().length < 5) {
-        // Ignore transient empty write by external sync client
-        return { status: 'ok', action: 'ignored-transient', changed: false };
-      }
-      const remoteHash = hashBufferOrString(remoteRaw);
-
-      if (remoteHash === localHash) {
-        this.localSyncConfig.lastSyncedHash = remoteHash;
-        if (!this.localSyncConfig.lastSyncedAt) {
-          this.localSyncConfig.lastSyncedAt = new Date().toISOString();
-        }
-        this.localSyncConfig.lastSyncStatus = 'ok';
-        this.localSyncConfig.lastSyncError = '';
-        this._writePersistedUiPrefs();
-        return { status: 'ok', action: 'in-sync', changed: false };
-      }
-
-      let decision = '';
-      if (forceMode === 'pull') {
-        decision = 'pull';
-      } else if (forceMode === 'push') {
-        decision = 'push';
-      } else if (this.localSyncConfig.lastSyncedHash) {
-        if (localHash === this.localSyncConfig.lastSyncedHash) {
-          // Local unchanged since last sync, remote changed -> Pull!
-          decision = 'pull';
-        } else if (remoteHash === this.localSyncConfig.lastSyncedHash) {
-          // Remote unchanged since last sync, local changed -> Push!
-          decision = 'push';
-        }
-      }
-
-      if (!decision) {
-        // Both modified independently (or no prior sync baseline) -> compare mtimeMs
-        const remoteStat = fs.statSync(syncFilePath);
-        const localStat = localExists ? fs.statSync(this.filePath) : { mtimeMs: 0 };
-        decision = remoteStat.mtimeMs > localStat.mtimeMs + 250 ? 'pull' : 'push';
-      }
-
-      if (decision === 'pull') {
-        this._applyPulledRawContent(remoteRaw);
-        this.localSyncConfig.lastSyncedHash = remoteHash;
-        this.localSyncConfig.lastSyncedAt = new Date().toISOString();
-        this.localSyncConfig.lastSyncStatus = 'ok';
-        this.localSyncConfig.lastSyncError = '';
-        this._writePersistedUiPrefs();
-        return { status: 'ok', action: 'pulled', changed: true };
-      }
-
-      const pushedOk = this._mirrorToSyncFolderSync(localRaw);
-      return {
-        status: pushedOk ? 'ok' : 'offline',
-        action: pushedOk ? 'pushed' : 'offline',
-        changed: false,
-      };
-    } catch (err) {
-      this.localSyncConfig.lastSyncStatus = 'offline';
-      this.localSyncConfig.lastSyncError = err.message;
-      return { status: 'offline', action: 'error', changed: false, error: err.message };
-    }
+  async syncNowAsync(options = {}) {
+    return syncEngine.syncTwoWayAsync(this, options);
   }
 
   async saveAsync() {
@@ -1922,6 +1707,7 @@ class Storage {
 
   encryptDatabase(newPassword) {
     if (!newPassword || this.isLocked) return false;
+    this._backupMetaCache.clear();
     this.masterPassword = newPassword;
     this.isEncrypted = true;
     this.isLocked = false;
@@ -1962,6 +1748,7 @@ class Storage {
     if (this.masterPassword && password !== this.masterPassword) {
       return false;
     }
+    this._backupMetaCache.clear();
     this.isEncrypted = false;
     this.isLocked = false;
     this.masterPassword = '';

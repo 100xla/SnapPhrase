@@ -1,12 +1,13 @@
 {
   "name": "snapphrase",
-  "version": "1.7.2",
-  "description": "SnapPhrase v1.7.2 — Fast, local, AES-256 encrypted text expander and snippet manager for Windows",
+  "version": "1.7.3",
+  "description": "SnapPhrase v1.7.3 — Fast, local, AES-256 encrypted text expander and snippet manager for Windows",
   "author": "SnapPhrase Project",
   "license": "MIT",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --test tests/*.test.js",
     "pack": "electron-builder --dir",
     "build:exe": "node build/build-release.js nsis portable",
     "build:installer": "node build/build-release.js nsis",
@@ -47,9 +48,6 @@
       "ui/**/*",
       "snapphrase.ico",
       "snapphrase.png",
-      "satztresor.ico",
-      "satztresor.png",
-      "logo.png",
       "package.json"
     ],
     "asar": true,

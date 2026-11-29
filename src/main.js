@@ -1,5 +1,5 @@
 /**
- * SnapPhrase v1.7.2 — Main Process
+ * SnapPhrase v1.7.3 — Main Process
  * Supports:
  * - Centered Spotlight Mode (Apple-inspired floating palette with smooth blurred & dimmed desktop backdrop)
  * - Automatic Bilingual UI & Templates (Auto-detects Windows language DE/EN + manual switch in Settings)
@@ -38,7 +38,7 @@ const { preparePastePayloads } = require('./markdown');
 
 const APP_ID = 'com.snapphrase.app';
 const APP_NAME = 'SnapPhrase';
-const APP_VERSION = '1.7.2';
+const APP_VERSION = '1.7.3';
 const CENTER_WIDTH_STANDARD = 1120;
 const CENTER_HEIGHT_STANDARD = 780;
 const CENTER_WIDTH_COMPACT = 580;
@@ -77,6 +77,7 @@ let simulatedAutostartForTests = false;
 let syncFolderWatcher = null;
 let syncWatchDebounceTimer = null;
 let lastWindowOpenSyncCheckAt = 0;
+let isSyncCheckInFlight = false;
 
 const hasCustomUserDataArg = process.argv.some((arg) => arg.startsWith('--user-data-dir'));
 const launchedHidden =
@@ -144,11 +145,8 @@ function getStorageFilePath() {
 function getAppIcon() {
   const candidates = [
     process.resourcesPath ? path.join(process.resourcesPath, 'snapphrase.ico') : '',
-    process.resourcesPath ? path.join(process.resourcesPath, 'satztresor.ico') : '',
     path.join(__dirname, '..', 'snapphrase.ico'),
     path.join(__dirname, '..', 'snapphrase.png'),
-    path.join(__dirname, '..', 'satztresor.ico'),
-    path.join(__dirname, '..', 'satztresor.png'),
     path.join(__dirname, '..', 'build', 'icon.png'),
   ].filter(Boolean);
 
@@ -684,18 +682,21 @@ function restartKeyboardHook() {
 
   const useDoubleTap = storage.getDoubleTapCtrlEnabled();
   const useHotstrings = storage.getHotstringsEnabled() && !storage.isLocked;
+  const wantHook = useDoubleTap || useHotstrings;
 
-  if (useDoubleTap || useHotstrings) {
-    win32.startKeyboardHook({
-      doubleTapCtrlEnabled: () => storage.getDoubleTapCtrlEnabled() && !isRecordingHotkey,
-      onDoubleTapCtrl: () => toggleWindow(false, 'keyboard'),
-      hotstringsEnabled: () => storage.getHotstringsEnabled() && !storage.isLocked && !isRecordingHotkey,
-      getTriggers: () => hotstringTriggers,
-      onHotstringMatch: handleHotstringMatch,
-      getExcludeHwnds: getOwnWindowHwnds,
-      isAppExcluded: (exeLower) => Boolean(exeLower && excludedAppsSet.has(exeLower)),
-    });
-  } else {
+  if (wantHook) {
+    if (!win32.isKeyboardHookActive()) {
+      win32.startKeyboardHook({
+        doubleTapCtrlEnabled: () => storage.getDoubleTapCtrlEnabled() && !isRecordingHotkey,
+        onDoubleTapCtrl: () => toggleWindow(false, 'keyboard'),
+        hotstringsEnabled: () => storage.getHotstringsEnabled() && !storage.isLocked && !isRecordingHotkey,
+        getTriggers: () => hotstringTriggers,
+        onHotstringMatch: handleHotstringMatch,
+        getExcludeHwnds: getOwnWindowHwnds,
+        isAppExcluded: (exeLower) => Boolean(exeLower && excludedAppsSet.has(exeLower)),
+      });
+    }
+  } else if (win32.isKeyboardHookActive()) {
     win32.stopKeyboardHook();
   }
 }
@@ -737,7 +738,7 @@ function handleHotstringMatch(match, targetHwnd) {
 }
 
 function sendDataToRenderer(options = {}) {
-  const { includeBackdropSnapshot = false } = options;
+  const { includeBackdropSnapshot = false, refreshSyncProviders = false } = options;
   rendererDataDirty = true;
   if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents || !isMainRendererReady) return;
 
@@ -771,7 +772,7 @@ function sendDataToRenderer(options = {}) {
     updateState: updater ? updater.getState() : null,
     insets: ctx.workAreaInsets,
     rollingBackups: storage.isLocked ? [] : storage.listRollingBackups(),
-    syncStatus: storage.getSyncStatus(),
+    syncStatus: storage.getSyncStatus({ refreshProviders: refreshSyncProviders }),
     snippets: storage.isLocked ? [] : storage.getSnippets(),
     categories: storage.isLocked ? [] : storage.getCategories(),
   };
@@ -1095,11 +1096,14 @@ function restoreClipboardSnapshot(snap, expectedInjectedText = null) {
 }
 
 async function executePaste(text, savedClipboardOverride = null, options = {}) {
-  const { richText = false } = options;
+  const { richText = false, variableReplacements = null } = options;
   const previousSnap = savedClipboardOverride !== null ? savedClipboardOverride : acquireClipboardSnapshot();
   const previousText = typeof previousSnap === 'string' ? previousSnap : (previousSnap.text || '');
   const resolved = resolveTemplates(text, previousText);
-  const { text: plainText, html, cursorOffset } = preparePastePayloads(resolved, { richText });
+  const { text: plainText, html, cursorOffset } = preparePastePayloads(resolved, {
+    richText,
+    variableReplacements,
+  });
 
   await win32.waitForModifiersReleased(220);
 
@@ -1507,7 +1511,7 @@ ipcMain.on('satztresor-msg', (event, data) => {
     }
 
     case 'paste': {
-      const { title, text, richText = false, forcePlainText = false } = data;
+      const { title, text, variableReplacements = null, richText = false, forcePlainText = false } = data;
       const savedClip = pendingPromptClipboard !== null ? pendingPromptClipboard : acquireClipboardSnapshot();
       pendingPromptClipboard = null;
 
@@ -1527,6 +1531,7 @@ ipcMain.on('satztresor-msg', (event, data) => {
 
         await executePaste(text, savedClip, {
           richText: Boolean(richText) && !forcePlainText,
+          variableReplacements: Array.isArray(variableReplacements) ? variableReplacements : null,
         });
         if (title) {
           storage.incrementUsage(title);
@@ -1543,10 +1548,11 @@ ipcMain.on('satztresor-msg', (event, data) => {
     }
 
     case 'copyToClipboardOnly': {
-      const { title, text, richText = false, forcePlainText = false } = data;
+      const { title, text, variableReplacements = null, richText = false, forcePlainText = false } = data;
       const resolved = resolveTemplates(text);
       const { text: plainText, html } = preparePastePayloads(resolved, {
         richText: Boolean(richText) && !forcePlainText,
+        variableReplacements: Array.isArray(variableReplacements) ? variableReplacements : null,
       });
       if (html) {
         clipboard.write({ text: plainText, html });
@@ -1991,6 +1997,11 @@ ipcMain.on('satztresor-msg', (event, data) => {
       break;
     }
 
+    case 'refreshSyncProviders': {
+      sendDataToRenderer({ refreshSyncProviders: true });
+      break;
+    }
+
     case 'chooseSyncFolder': {
       handleChooseSyncFolder(data);
       break;
@@ -2004,7 +2015,7 @@ ipcMain.on('satztresor-msg', (event, data) => {
     case 'disconnectSyncFolder': {
       stopSyncWatcher();
       storage.disconnectSyncFolder();
-      sendDataToRenderer();
+      sendDataToRenderer({ refreshSyncProviders: true });
       mainWindow.webContents.send('satztresor-msg', {
         type: 'showToast',
         message: isEn()
@@ -2244,19 +2255,29 @@ function setupSyncWatcher() {
   }
 }
 
-function performAutoSyncCheck({ silent = true, force = '' } = {}) {
+async function performAutoSyncCheck({ silent = true, force = '' } = {}) {
   if (!storage || !storage.localSyncConfig || !storage.localSyncConfig.folderPath) {
     return { status: 'idle', changed: false };
   }
+  if (isSyncCheckInFlight) {
+    return { status: 'ok', changed: false, skipped: true };
+  }
 
-  const res = storage.syncNow({ force });
+  isSyncCheckInFlight = true;
+  let res;
+  try {
+    res = await storage.syncNowAsync({ force });
+  } finally {
+    isSyncCheckInFlight = false;
+  }
+
   if (res.changed) {
     registerHotkeys();
     restartKeyboardHook();
     syncSystemTheme();
     syncNativeBackdrop();
     syncWindowGeometry();
-    sendDataToRenderer();
+    sendDataToRenderer({ refreshSyncProviders: !silent });
     updateTrayMenu();
     if (mainWindow && !mainWindow.isDestroyed() && isMainRendererReady) {
       mainWindow.webContents.send('satztresor-msg', {
@@ -2269,8 +2290,23 @@ function performAutoSyncCheck({ silent = true, force = '' } = {}) {
     return res;
   }
 
+  if (res.conflictBackupName && mainWindow && !mainWindow.isDestroyed() && isMainRendererReady) {
+    mainWindow.webContents.send('satztresor-msg', {
+      type: 'showToast',
+      message: isEn()
+        ? `⚠️ Sync conflict — remote copy saved as ${res.conflictBackupName}`
+        : `⚠️ Sync-Konflikt — Cloud-Kopie gesichert als ${res.conflictBackupName}`,
+    });
+    if (!silent) {
+      sendDataToRenderer({ refreshSyncProviders: true });
+    } else {
+      markDataDirtyAndSync();
+    }
+    return res;
+  }
+
   if (!silent) {
-    sendDataToRenderer();
+    sendDataToRenderer({ refreshSyncProviders: true });
     if (mainWindow && !mainWindow.isDestroyed() && isMainRendererReady) {
       const ok = res.status === 'ok';
       mainWindow.webContents.send('satztresor-msg', {

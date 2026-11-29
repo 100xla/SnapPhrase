@@ -1,6 +1,8 @@
 /**
- * SnapPhrase v1.7.2 — Markdown & Rich-Text Clipboard Formatter
+ * SnapPhrase v1.7.3 — Markdown & Rich-Text Clipboard Formatter
  */
+
+const { applyVariableReplacements } = require('./templates');
 
 const CURSOR_SENTINEL = '\uE000SNAPCURSOR\uE000';
 const SAFE_URL_RE = /^(https?:\/\/|mailto:|tel:)/i;
@@ -213,17 +215,35 @@ function markdownToClipboardFormats(rawText) {
   return { text: plainText, editorText, html: htmlParts.join('') };
 }
 
-function preparePastePayloads(resolvedText, { richText = false } = {}) {
+function preparePastePayloads(resolvedText, { richText = false, variableReplacements = null } = {}) {
   const input = String(resolvedText || '');
   const cursorMatch = input.match(/\{cursor\}/i);
+  const hasCursor = Boolean(cursorMatch && cursorMatch.index !== undefined);
 
-  if (!richText) {
-    if (!cursorMatch || cursorMatch.index === undefined) {
-      return { text: input, html: null, cursorOffset: 0 };
-    }
+  // Extract first {cursor} into sentinel and strip any duplicate {cursor} markers before variable substitution
+  let workText = input;
+  if (hasCursor) {
     const idx = cursorMatch.index;
     const before = input.slice(0, idx);
-    const after = input.slice(idx + cursorMatch[0].length);
+    const afterFirst = input.slice(idx + cursorMatch[0].length).replace(/\{cursor\}/gi, '');
+    workText = before + CURSOR_SENTINEL + afterFirst;
+  }
+
+  // Apply interactive prompt inputs AFTER template resolution & cursor extraction so user text stays 100% literal
+  if (Array.isArray(variableReplacements) && variableReplacements.length > 0) {
+    workText = applyVariableReplacements(workText, variableReplacements);
+  }
+
+  if (!richText) {
+    if (!hasCursor) {
+      return { text: workText, html: null, cursorOffset: 0 };
+    }
+    const sIdx = workText.indexOf(CURSOR_SENTINEL);
+    if (sIdx === -1) {
+      return { text: workText, html: null, cursorOffset: 0 };
+    }
+    const before = workText.slice(0, sIdx);
+    const after = workText.slice(sIdx + CURSOR_SENTINEL.length);
     return {
       text: before + after,
       html: null,
@@ -231,14 +251,7 @@ function preparePastePayloads(resolvedText, { richText = false } = {}) {
     };
   }
 
-  let withSentinel = input;
-  const hasCursor = Boolean(cursorMatch && cursorMatch.index !== undefined);
-  if (hasCursor) {
-    const idx = cursorMatch.index;
-    withSentinel = input.slice(0, idx) + CURSOR_SENTINEL + input.slice(idx + cursorMatch[0].length);
-  }
-
-  const formatted = markdownToClipboardFormats(withSentinel);
+  const formatted = markdownToClipboardFormats(workText);
   let cursorOffset = 0;
   let finalText = formatted.text;
   let finalHtml = formatted.html;

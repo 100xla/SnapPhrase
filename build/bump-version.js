@@ -58,6 +58,7 @@ if (fs.existsSync(lockPath)) {
 const genericHeaderFiles = [
   'src/main.js',
   'src/storage.js',
+  'src/sync.js',
   'src/win32.js',
   'src/crypto.js',
   'src/preload.js',

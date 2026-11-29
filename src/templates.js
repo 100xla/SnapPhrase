@@ -1,5 +1,5 @@
 /**
- * SnapPhrase v1.7.2 — Dynamic Date, Time & Variable Placeholder Engine
+ * SnapPhrase v1.7.3 — Dynamic Date, Time & Variable Placeholder Engine
  */
 
 const GERMAN_WEEKDAYS = ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'];
@@ -16,7 +16,7 @@ function pad2(n) {
   return String(n).padStart(2, '0');
 }
 
-function formatDateTimeCustom(d, fmt) {
+function formatDateTimeCustom(d, fmt, effectiveLanguage = 'de') {
   const YYYY = String(d.getFullYear());
   const YY = YYYY.slice(-2);
   const M = d.getMonth() + 1;
@@ -33,15 +33,26 @@ function formatDateTimeCustom(d, fmt) {
   const ss = pad2(s);
   const ampmUpper = H >= 12 ? 'PM' : 'AM';
   const ampmLower = H >= 12 ? 'pm' : 'am';
+  const isEn = effectiveLanguage === 'en';
+  const monthFull = (isEn ? ENGLISH_MONTHS : GERMAN_MONTHS)[d.getMonth()];
+  const monthShort = (isEn ? ENGLISH_MONTHS_SHORT : GERMAN_MONTHS_SHORT)[d.getMonth()];
+  const weekdayFull = (isEn ? ENGLISH_WEEKDAYS : GERMAN_WEEKDAYS)[d.getDay()];
+  const weekdayShort = (isEn ? ENGLISH_WEEKDAYS_SHORT : GERMAN_WEEKDAYS_SHORT)[d.getDay()];
 
   const tokenMap = {
+    MMMM: monthFull,
+    MMM: monthShort,
+    dddd: weekdayFull,
+    ddd: weekdayShort,
     YYYY,
     yyyy: YYYY,
     YY,
     yy: YY,
     MM,
+    M: String(M),
     DD,
     dd: DD,
+    D: String(D),
     HH,
     hh,
     mm,
@@ -51,9 +62,17 @@ function formatDateTimeCustom(d, fmt) {
   };
 
   return String(fmt || '').replace(
-    /YYYY|yyyy|YY|yy|MM|DD|dd|HH|hh|mm|ss|\bA\b|\ba\b/g,
+    /MMMM|MMM|dddd|ddd|YYYY|yyyy|YY|yy|MM|DD|dd|HH|hh|mm|ss|\bM\b|\bD\b|\bA\b|\ba\b/g,
     (tok) => tokenMap[tok]
   );
+}
+
+function addMonthsClamped(d, amount) {
+  const origDay = d.getDate();
+  d.setDate(1);
+  d.setMonth(d.getMonth() + amount);
+  const maxDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(origDay, maxDay));
 }
 
 function applyDateOffsets(baseDate, offsetTokens) {
@@ -72,12 +91,29 @@ function applyDateOffsets(baseDate, offsetTokens) {
     } else if (unit === 'w') {
       d.setDate(d.getDate() + amount * 7);
     } else if (unit === 'm') {
-      d.setMonth(d.getMonth() + amount);
+      addMonthsClamped(d, amount);
     } else if (unit === 'y') {
-      d.setFullYear(d.getFullYear() + amount);
+      addMonthsClamped(d, amount * 12);
     }
   }
   return d;
+}
+
+function applyVariableReplacements(text, variableReplacements) {
+  let out = String(text || '');
+  if (!Array.isArray(variableReplacements) || variableReplacements.length === 0) {
+    return out;
+  }
+  for (const entry of variableReplacements) {
+    if (!entry || !Array.isArray(entry.occurrences)) continue;
+    const val = String(entry.value ?? '');
+    for (const occ of entry.occurrences) {
+      if (typeof occ === 'string' && occ.length > 0) {
+        out = out.replaceAll(occ, val);
+      }
+    }
+  }
+  return out;
 }
 
 function formatDateByPreset(d, preset, tagKeyword = 'datum', effectiveLanguage = 'de') {
@@ -106,7 +142,8 @@ function formatDateByPreset(d, preset, tagKeyword = 'datum', effectiveLanguage =
     return `${DD}.${MM}.${YYYY}`;
   }
 
-  return formatDateTimeCustom(d, preset);
+  const useDe = String(tagKeyword || '').toLowerCase() === 'datum' || effectiveLanguage !== 'en';
+  return formatDateTimeCustom(d, preset, useDe ? 'de' : 'en');
 }
 
 function resolveTemplates(text, sourceClipboardText = null, options = {}) {
@@ -141,7 +178,8 @@ function resolveTemplates(text, sourceClipboardText = null, options = {}) {
     if (['', 'iso', 'us', 'uk', 'gb', 'de', 'eu', 'long'].includes(fmtLower)) {
       return formatDateByPreset(targetDate, fmtLower, keyword, effectiveLanguage);
     }
-    return formatDateTimeCustom(targetDate, fmtSpec);
+    const useDe = String(keyword || '').toLowerCase() === 'datum' || effectiveLanguage !== 'en';
+    return formatDateTimeCustom(targetDate, fmtSpec, useDe ? 'de' : 'en');
   });
 
   resolved = resolved.replace(/\{wochentag\}/gi, GERMAN_WEEKDAYS[now.getDay()]);
@@ -191,6 +229,7 @@ function resolveTemplates(text, sourceClipboardText = null, options = {}) {
 module.exports = {
   formatDateTimeCustom,
   applyDateOffsets,
+  applyVariableReplacements,
   formatDateByPreset,
   resolveTemplates,
   GERMAN_WEEKDAYS,

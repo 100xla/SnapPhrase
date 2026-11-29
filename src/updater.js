@@ -1,5 +1,5 @@
 /**
- * SnapPhrase v1.7.2 — Automatic Update Engine (GitHub Releases + Delta Updates + Self-Update)
+ * SnapPhrase v1.7.3 — Automatic Update Engine (GitHub Releases + Delta Updates + Self-Update)
  * - Microsoft Store builds (process.windowsStore): Self-updater disabled; managed natively by Microsoft Store.
  * - Installed NSIS builds: Silent background delta-downloads (.blockmap + SHA-512 verification)
  *   via electron-updater, installable with 1 click or automatically on next app quit,
@@ -12,6 +12,7 @@ const https = require('https');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const INITIAL_CHECK_DELAY_MS = 8000;
@@ -98,6 +99,80 @@ function fetchLatestGitHubRelease(owner, repo, currentVersion) {
     });
     req.on('error', (err) => reject(err));
     req.end();
+  });
+}
+
+function computeFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+    stream.on('error', reject);
+  });
+}
+
+function parseSha256Sums(text) {
+  const map = new Map();
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (m) {
+      const hash = m[1].toLowerCase();
+      const fileName = path.basename(m[2].trim()).toLowerCase();
+      map.set(fileName, hash);
+    }
+  }
+  return map;
+}
+
+function fetchTextWithRedirects(url, maxRedirects = 4) {
+  return new Promise((resolve, reject) => {
+    const visit = (targetUrl, redirectsLeft) => {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(targetUrl);
+      } catch (err) {
+        return reject(new Error('Invalid SHA256SUMS URL'));
+      }
+
+      const req = https.get(
+        {
+          hostname: parsedUrl.hostname,
+          path: parsedUrl.pathname + parsedUrl.search,
+          headers: {
+            'User-Agent': 'SnapPhrase-Updater',
+            Accept: 'text/plain,*/*',
+          },
+          timeout: 12000,
+        },
+        (res) => {
+          if (
+            res.statusCode >= 300 &&
+            res.statusCode < 400 &&
+            res.headers.location &&
+            redirectsLeft > 0
+          ) {
+            res.resume();
+            return visit(new URL(res.headers.location, targetUrl).toString(), redirectsLeft - 1);
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            res.resume();
+            return reject(new Error(`SHA256SUMS HTTP ${res.statusCode}`));
+          }
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            if (body.length < 65536) body += chunk;
+          });
+          res.on('end', () => resolve(body));
+        }
+      );
+
+      req.on('timeout', () => req.destroy(new Error('SHA256SUMS request timed out')));
+      req.on('error', reject);
+    };
+
+    visit(url, maxRedirects);
   });
 }
 
@@ -218,6 +293,8 @@ class SnapPhraseUpdater {
     this.periodicTimer = null;
     this.directDownloadedFile = null;
     this.directDownloadedMode = null; // 'nsis' | 'portable'
+    this.pendingSha256SumsUrl = null;
+    this.pendingAssetName = '';
     this.usedElectronUpdaterForCurrentDownload = false;
 
     this.state = {
@@ -543,11 +620,16 @@ class SnapPhraseUpdater {
             a.name.toLowerCase().includes('setup') &&
             a.name.toLowerCase().endsWith('.exe')
         );
+        const sha256Asset = assets.find(
+          (a) => typeof a.name === 'string' && a.name.toLowerCase() === 'sha256sums.txt'
+        );
         const preferredAsset = this.isPortable ? portableAsset || setupAsset : setupAsset || portableAsset;
         const downloadUrl =
           preferredAsset?.browser_download_url ||
           release.html_url ||
           `https://github.com/${parsed.owner}/${parsed.repo}/releases/latest`;
+        this.pendingSha256SumsUrl = sha256Asset?.browser_download_url || null;
+        this.pendingAssetName = preferredAsset?.name || '';
 
         const canSelfInstall = Boolean(preferredAsset?.browser_download_url && this.isPackaged);
         if (canSelfInstall) {
@@ -649,6 +731,29 @@ class SnapPhraseUpdater {
           errorMessage: null,
         });
       });
+
+      if (this.pendingSha256SumsUrl && this.pendingAssetName) {
+        let expectedHash = '';
+        try {
+          const sumsText = await fetchTextWithRedirects(this.pendingSha256SumsUrl);
+          expectedHash = parseSha256Sums(sumsText).get(this.pendingAssetName.toLowerCase()) || '';
+        } catch (sumErr) {
+          console.warn('[Updater] Could not fetch SHA256SUMS.txt:', sumErr?.message || sumErr);
+        }
+        if (expectedHash) {
+          const actualHash = await computeFileSha256(destPath);
+          if (actualHash !== expectedHash) {
+            try {
+              if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+            } catch (e) {}
+            throw new Error(
+              en
+                ? 'SHA-256 verification failed — update aborted.'
+                : 'SHA-256-Prüfsumme stimmt nicht überein — Update abgebrochen.'
+            );
+          }
+        }
+      }
 
       this.directDownloadedFile = destPath;
       this.isDirectDownloading = false;
@@ -886,4 +991,6 @@ module.exports = {
   SatzTresorUpdater: SnapPhraseUpdater,
   compareSemver,
   parseSemverParts,
+  computeFileSha256,
+  parseSha256Sums,
 };

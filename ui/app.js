@@ -1,5 +1,5 @@
 /**
- * SnapPhrase v1.7.2 — Renderer Application Logic
+ * SnapPhrase v1.7.3 — Renderer Application Logic
  * Apple-inspired Spotlight UI with token search, smart template prompts, hotstring configuration,
  * automatic DE/EN localization, background software updates, non-blocking confirmation modals,
  * custom context menu, favorites, and encryption management.
@@ -16,7 +16,7 @@
   }
 
   const state = {
-    version: '1.7.2',
+    version: '1.7.3',
     language: 'auto', // 'auto' | 'de' | 'en'
     effectiveLanguage: detectBrowserLanguage(), // 'de' | 'en'
     isWindowsStore: false,
@@ -40,6 +40,7 @@
     rollingBackups: [],
     backupsPanelOpen: false,
     forcePlainTextForPrompt: false,
+    promptActionMode: 'paste', // 'paste' | 'copy'
     restoreClipboard: true,
     activeHotkeys: ['Control+Space'],
     isRecordingHotkey: false,
@@ -122,16 +123,13 @@
   const settingsModal = document.getElementById('settingsModal');
   const languageSegmented = document.getElementById('languageSegmented');
   const settingAutostart = document.getElementById('settingAutostart');
-  const settingTheme = document.getElementById('settingTheme');
   const themeSegmented = document.getElementById('themeSegmented');
-  const settingBackdropMode = document.getElementById('settingBackdropMode');
   const backdropSegmented = document.getElementById('backdropSegmented');
   const backdropBlurConfigPanel = document.getElementById('backdropBlurConfigPanel');
   const settingBackdropBlurPercent = document.getElementById('settingBackdropBlurPercent');
   const backdropBlurPercentValue = document.getElementById('backdropBlurPercentValue');
   const settingBackdropDimPercent = document.getElementById('settingBackdropDimPercent');
   const backdropDimPercentValue = document.getElementById('backdropDimPercentValue');
-  const settingDimBackground = document.getElementById('settingDimBackground');
   const settingRestoreClipboard = document.getElementById('settingRestoreClipboard');
   const settingHotstringsEnabled = document.getElementById('settingHotstringsEnabled');
   const settingHotstringPrefix = document.getElementById('settingHotstringPrefix');
@@ -209,9 +207,11 @@
   const confirmMessage = document.getElementById('confirmMessage');
   const confirmInput = document.getElementById('confirmInput');
   const btnConfirmCancel = document.getElementById('btnConfirmCancel');
+  const btnConfirmAlt = document.getElementById('btnConfirmAlt');
   const btnConfirmOk = document.getElementById('btnConfirmOk');
   let confirmResolver = null;
   let confirmInputMode = false;
+  let confirmTriMode = false;
 
   // Custom Context Menu
   const contextMenu = document.getElementById('contextMenu');
@@ -627,6 +627,8 @@
     message = '',
     confirmText = 'OK',
     cancelText = isEn() ? 'Cancel' : 'Abbrechen',
+    altText = '',
+    altDanger = false,
     showCancel = true,
     danger = false,
     inputMode = false,
@@ -636,12 +638,18 @@
     return new Promise((resolve) => {
       confirmResolver = resolve;
       confirmInputMode = Boolean(inputMode);
+      confirmTriMode = Boolean(altText);
       confirmTitle.textContent = title;
       confirmMessage.textContent = message;
       btnConfirmOk.textContent = confirmText;
       btnConfirmOk.className = danger ? 'btn btn-danger' : 'btn btn-primary';
       btnConfirmCancel.textContent = cancelText;
       btnConfirmCancel.style.display = showCancel ? 'inline-flex' : 'none';
+      if (btnConfirmAlt) {
+        btnConfirmAlt.style.display = confirmTriMode ? 'inline-flex' : 'none';
+        btnConfirmAlt.textContent = confirmTriMode ? String(altText) : '';
+        btnConfirmAlt.className = altDanger ? 'btn btn-danger' : 'btn btn-secondary';
+      }
       if (confirmInput) {
         confirmInput.style.display = confirmInputMode ? 'block' : 'none';
         confirmInput.value = confirmInputMode ? String(initialValue || '') : '';
@@ -659,27 +667,43 @@
     });
   }
 
-  function resolveConfirmModal(result) {
+  function resolveConfirmModal(outcome) {
+    const normalized =
+      outcome === 'confirm' || outcome === true
+        ? 'confirm'
+        : outcome === 'alt'
+          ? 'alt'
+          : 'cancel';
     confirmModal.classList.remove('active');
     const isInput = confirmInputMode;
+    const isTri = confirmTriMode;
     const val = confirmInput ? confirmInput.value : '';
     confirmInputMode = false;
+    confirmTriMode = false;
     if (confirmInput) {
       confirmInput.style.display = 'none';
+    }
+    if (btnConfirmAlt) {
+      btnConfirmAlt.style.display = 'none';
     }
     if (confirmResolver) {
       const fn = confirmResolver;
       confirmResolver = null;
-      if (isInput) {
-        fn(result ? val : null);
+      if (isTri) {
+        fn(normalized);
+      } else if (isInput) {
+        fn(normalized === 'confirm' ? val : null);
       } else {
-        fn(result);
+        fn(normalized === 'confirm');
       }
     }
   }
 
-  btnConfirmOk.addEventListener('click', () => resolveConfirmModal(true));
-  btnConfirmCancel.addEventListener('click', () => resolveConfirmModal(false));
+  btnConfirmOk.addEventListener('click', () => resolveConfirmModal('confirm'));
+  if (btnConfirmAlt) {
+    btnConfirmAlt.addEventListener('click', () => resolveConfirmModal('alt'));
+  }
+  btnConfirmCancel.addEventListener('click', () => resolveConfirmModal('cancel'));
 
   function handleIncomingMessage(data) {
     if (typeof data === 'string') {
@@ -721,13 +745,10 @@
         if (typeof data.backdropMode === 'string') {
           state.backdropMode = data.backdropMode;
           state.dimBackground = data.backdropMode !== 'off';
-          if (settingBackdropMode) settingBackdropMode.value = state.backdropMode;
         } else if (typeof data.dimBackground !== 'undefined') {
           state.dimBackground = !!data.dimBackground;
           state.backdropMode = state.dimBackground ? 'blur' : 'off';
-          if (settingBackdropMode) settingBackdropMode.value = state.backdropMode;
         }
-        if (settingDimBackground) settingDimBackground.checked = state.dimBackground;
         if (typeof data.backdropBlurPercent === 'number') {
           state.backdropBlurPercent = data.backdropBlurPercent;
         }
@@ -843,13 +864,10 @@
         if (typeof data.backdropMode === 'string') {
           state.backdropMode = data.backdropMode;
           state.dimBackground = data.backdropMode !== 'off';
-          if (settingBackdropMode) settingBackdropMode.value = state.backdropMode;
         } else if (typeof data.dimBackground !== 'undefined') {
           state.dimBackground = !!data.dimBackground;
           state.backdropMode = state.dimBackground ? 'blur' : 'off';
-          if (settingBackdropMode) settingBackdropMode.value = state.backdropMode;
         }
-        if (settingDimBackground) settingDimBackground.checked = state.dimBackground;
         if (typeof data.backdropBlurPercent === 'number') {
           state.backdropBlurPercent = data.backdropBlurPercent;
         }
@@ -1028,18 +1046,28 @@
             ? 'Existing Snippets Found in Sync Folder'
             : 'Bereits Bausteine im Sync-Ordner gefunden',
           message: en
-            ? `The folder "${folderPath}" already contains a bausteine.ini file.\n\nWould you like to load the snippets from that folder (a local backup of your current snippets will be saved automatically), or overwrite the folder with your current local snippets?`
-            : `Im Ordner „${folderPath}“ befindet sich bereits eine bausteine.ini.\n\nMöchtest du die vorhandenen Bausteine aus diesem Ordner laden (dein bisheriger lokaler Stand wird vorher automatisch gesichert) oder den Ordner mit deinen aktuellen lokalen Bausteinen überschreiben?`,
+            ? `The folder "${folderPath}" already contains a bausteine.ini file.\n\nWould you like to load the snippets from that folder (a local backup of your current snippets will be saved automatically), overwrite the folder with your local snippets, or cancel?`
+            : `Im Ordner „${folderPath}“ befindet sich bereits eine bausteine.ini.\n\nMöchtest du die vorhandenen Bausteine aus diesem Ordner laden (dein bisheriger lokaler Stand wird vorher automatisch gesichert), den Ordner mit deinen lokalen Bausteinen überschreiben oder abbrechen?`,
           confirmText: en ? 'Load from Sync Folder' : 'Aus Sync-Ordner laden',
-          cancelText: en ? 'Overwrite with Local' : 'Mit lokalen überschreiben',
+          altText: en ? 'Overwrite with Local' : 'Mit lokalen überschreiben',
+          altDanger: true,
+          cancelText: en ? 'Cancel' : 'Abbrechen',
           showCancel: true,
           danger: false,
-        }).then((choosePull) => {
-          sendIPC('chooseSyncFolder', {
-            targetFolder: folderPath,
-            providerId,
-            resolutionMode: choosePull ? 'pull' : 'push',
-          });
+        }).then((choice) => {
+          if (choice === 'confirm') {
+            sendIPC('chooseSyncFolder', {
+              targetFolder: folderPath,
+              providerId,
+              resolutionMode: 'pull',
+            });
+          } else if (choice === 'alt') {
+            sendIPC('chooseSyncFolder', {
+              targetFolder: folderPath,
+              providerId,
+              resolutionMode: 'push',
+            });
+          }
         });
         break;
       }
@@ -1656,7 +1684,6 @@
 
   function applyTheme(theme) {
     document.documentElement.className = theme === 'light' ? 'light' : 'dark';
-    if (settingTheme) settingTheme.value = theme;
     syncSegmentedControls();
   }
 
@@ -2402,9 +2429,14 @@
   function handleSnippetCopyOnly(item, options = {}) {
     if (!item) return;
     const { forcePlainText = false } = options;
+    const rawContent = item.content || '';
+    if (/\{\?([^}]+)\}/.test(rawContent)) {
+      openPromptModal(item, { forcePlainText, actionMode: 'copy' });
+      return;
+    }
     sendIPC('copyToClipboardOnly', {
       title: item.title,
-      text: item.content || '',
+      text: rawContent,
       richText: !!item.richText,
       forcePlainText: !!forcePlainText,
     });
@@ -2456,7 +2488,18 @@
     const en = isEn();
     state.currentPromptSnippet = item;
     state.forcePlainTextForPrompt = !!options.forcePlainText;
+    state.promptActionMode = options.actionMode === 'copy' ? 'copy' : 'paste';
     promptTitle.textContent = item.title;
+    if (btnConfirmPromptLabel) {
+      btnConfirmPromptLabel.textContent =
+        state.promptActionMode === 'copy'
+          ? en
+            ? 'Copy'
+            : 'Kopieren'
+          : en
+            ? 'Insert'
+            : 'Einfügen';
+    }
     promptFieldsContainer.innerHTML = '';
 
     const fields = extractVariables(item.content);
@@ -2471,6 +2514,7 @@
       group.appendChild(label);
 
       let inputElem;
+      let isTextareaField = false;
       if (f.options) {
         inputElem = document.createElement('select');
         inputElem.className = 'form-select';
@@ -2483,6 +2527,7 @@
       } else {
         const isMultiline = /text|nachricht|inhalt|grund|multi|message|body|notes|reason/i.test(f.name);
         if (isMultiline) {
+          isTextareaField = true;
           inputElem = document.createElement('textarea');
           inputElem.className = 'form-textarea';
           inputElem.rows = 3;
@@ -2519,6 +2564,14 @@
       });
 
       group.appendChild(inputElem);
+      if (isTextareaField) {
+        const hintEl = document.createElement('div');
+        hintEl.className = 'prompt-field-hint';
+        hintEl.textContent = en
+          ? 'Ctrl+Enter to confirm · Enter for new line'
+          : 'Strg+Enter zum Bestätigen · Enter für Zeilenumbruch';
+        group.appendChild(hintEl);
+      }
       promptFieldsContainer.appendChild(group);
     });
 
@@ -2534,38 +2587,44 @@
 
   function submitPrompt() {
     if (!state.currentPromptSnippet) return;
-    let text = state.currentPromptSnippet.content;
-
-    const fields = extractVariables(text);
+    const rawTemplate = state.currentPromptSnippet.content || '';
+    const fields = extractVariables(rawTemplate);
     const inputs = promptFieldsContainer.querySelectorAll('input, select, textarea');
+    const variableReplacements = [];
 
     inputs.forEach((inp) => {
       const varName = inp.dataset.varName;
-      const val = inp.value;
       const fieldData = fields.find((f) => f.name === varName);
       if (fieldData) {
-        fieldData.occurrences.forEach((occ) => {
-          text = text.replaceAll(occ, val);
+        variableReplacements.push({
+          occurrences: fieldData.occurrences,
+          value: inp.value,
         });
       }
     });
 
+    const isCopyOnly = state.promptActionMode === 'copy';
     promptModal.classList.remove('active');
-    sendIPC('paste', {
+    sendIPC(isCopyOnly ? 'copyToClipboardOnly' : 'paste', {
       title: state.currentPromptSnippet.title,
-      text,
+      text: rawTemplate,
+      variableReplacements,
       richText: !!state.currentPromptSnippet.richText,
       forcePlainText: !!state.forcePlainTextForPrompt,
     });
-    showToast(isEn() ? '✓ Inserted' : '✓ Eingefügt');
+    if (!isCopyOnly) {
+      showToast(isEn() ? '✓ Inserted' : '✓ Eingefügt');
+    }
     state.currentPromptSnippet = null;
     state.forcePlainTextForPrompt = false;
+    state.promptActionMode = 'paste';
   }
 
   function cancelPrompt() {
     promptModal.classList.remove('active');
     state.currentPromptSnippet = null;
     state.forcePlainTextForPrompt = false;
+    state.promptActionMode = 'paste';
     sendIPC('cancelPrompt');
     searchInput.focus();
   }
@@ -3003,9 +3062,6 @@
     closeContextMenu();
     stopHotkeyRecording(true);
     if (settingAutostart) settingAutostart.checked = state.autostart;
-    if (settingTheme) settingTheme.value = state.theme;
-    if (settingBackdropMode) settingBackdropMode.value = state.backdropMode || 'blur';
-    if (settingDimBackground) settingDimBackground.checked = state.dimBackground;
     if (settingRestoreClipboard) settingRestoreClipboard.checked = state.restoreClipboard;
     if (settingDoubleTapCtrl) settingDoubleTapCtrl.checked = state.doubleTapCtrlEnabled;
     syncSegmentedControls();
@@ -3017,6 +3073,7 @@
     updateSecurityButtonsUI();
     renderUpdateUI();
     settingsModal.classList.add('active');
+    sendIPC('refreshSyncProviders');
   }
 
   if (btnCloseSettings) {
@@ -3058,14 +3115,6 @@
     });
   }
 
-  if (settingTheme) {
-    settingTheme.addEventListener('change', (e) => {
-      state.theme = e.target.value;
-      applyTheme(state.theme);
-      sendIPC('setTheme', { theme: e.target.value });
-    });
-  }
-
   if (backdropSegmented) {
     backdropSegmented.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-backdrop-val]');
@@ -3073,15 +3122,6 @@
       const nextMode = btn.dataset.backdropVal;
       if (!nextMode || nextMode === state.backdropMode) return;
       state.backdropMode = nextMode;
-      state.dimBackground = state.backdropMode !== 'off';
-      syncBodyClasses();
-      sendIPC('setBackdropMode', { mode: state.backdropMode });
-    });
-  }
-
-  if (settingBackdropMode) {
-    settingBackdropMode.addEventListener('change', (e) => {
-      state.backdropMode = e.target.value;
       state.dimBackground = state.backdropMode !== 'off';
       syncBodyClasses();
       sendIPC('setBackdropMode', { mode: state.backdropMode });
@@ -3133,14 +3173,6 @@
       state.backdropDimPercent = pct;
       renderBackdropTuneUI();
       sendIPC('setBackdropDimPercent', { dimPercent: pct });
-    });
-  }
-
-  if (settingDimBackground) {
-    settingDimBackground.addEventListener('change', (e) => {
-      state.dimBackground = e.target.checked;
-      syncBodyClasses();
-      sendIPC('setDimBackground', { enabled: e.target.checked });
     });
   }
 
@@ -3566,13 +3598,15 @@
   function closeAllModals() {
     stopHotkeyRecording(true);
     if (confirmModal.classList.contains('active')) {
-      resolveConfirmModal(false);
+      resolveConfirmModal('cancel');
     }
     promptModal.classList.remove('active');
     managerModal.classList.remove('active');
     settingsModal.classList.remove('active');
     cryptoModal.classList.remove('active');
     state.currentPromptSnippet = null;
+    state.forcePlainTextForPrompt = false;
+    state.promptActionMode = 'paste';
   }
 
   window.addEventListener('blur', () => {
@@ -3615,10 +3649,10 @@
     if (confirmModal.classList.contains('active')) {
       if (e.key === 'Enter') {
         e.preventDefault();
-        resolveConfirmModal(true);
+        resolveConfirmModal('confirm');
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        resolveConfirmModal(false);
+        resolveConfirmModal('cancel');
       }
       return;
     }
